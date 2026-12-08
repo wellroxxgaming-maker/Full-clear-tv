@@ -1,0 +1,105 @@
+name: Build CleanYourTV (Launcher + all modules)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # cleanyourtv-part1/2/3.zip മൂന്നും ഒരേ ഫോൾഡറിലേക്ക് എക്സ്ട്രാക്ട് ചെയ്ത്
+      # ഒറിജിനൽ റിപ്പോ അതുപോലെ തന്നെ പുനർനിർമ്മിക്കുന്നു.
+      - name: Join and extract all ZIP parts
+        run: |
+          mkdir -p src
+          found=0
+          for z in $(find . -maxdepth 2 -name 'cleanyourtv-part*.zip' -not -path './.git/*' | sort); do
+            echo "Extracting $z"
+            unzip -q -o "$z" -d src
+            found=$((found+1))
+          done
+          if [ "$found" -lt 3 ]; then
+            echo "::error::3 ZIP ഭാഗങ്ങൾ വേണം (part1, part2, part3). കിട്ടിയത്: $found"
+            exit 1
+          fi
+          ROOT="$GITHUB_WORKSPACE/src/cleanyourtv-3.6.0"
+          [ -d "$ROOT/launcher" ] || { echo "::error::launcher ഫോൾഡർ കണ്ടില്ല"; exit 1; }
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+          find "$ROOT" -name gradlew -exec chmod +x {} \;
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platforms;android-34 build-tools;34.0.0
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build launcher
+        working-directory: ${{ env.ROOT }}/launcher
+        run: |
+          ./gradlew --no-daemon assembleRelease
+          mkdir -p "$GITHUB_WORKSPACE/out/launcher"
+          cp app/build/outputs/apk/release/*.apk "$GITHUB_WORKSPACE/out/launcher/tvhome-launcher.apk"
+
+      # ഓരോ മൊഡ്യൂളും വേറെ APK ആയി ബിൽഡ് ചെയ്യുന്നു.
+      # ഒരെണ്ണം ഫെയിൽ ആയാലും ബാക്കിയെല്ലാം ബിൽഡ് ആകും; അവസാനം ലിസ്റ്റ് കാണിക്കും.
+      - name: Build all modules (addons)
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out/modules"
+          ok=""; failed=""
+          for d in "$ROOT"/addons/*/; do
+            name=$(basename "$d")
+            [ -f "$d/gradlew" ] || continue
+            echo "::group::$name"
+            if (cd "$d" && ./gradlew --no-daemon assembleRelease); then
+              for apk in "$d"app/build/outputs/apk/release/*.apk; do
+                [ -f "$apk" ] && cp "$apk" "$GITHUB_WORKSPACE/out/modules/$name.apk"
+              done
+              ok="$ok $name"
+            else
+              failed="$failed $name"
+            fi
+            echo "::endgroup::"
+          done
+          echo "Built OK:$ok"
+          if [ -n "$failed" ]; then
+            echo "::warning::Failed modules:$failed"
+          fi
+
+      - name: Package themes and wallpapers
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out/themes"
+          cd "$ROOT"
+          zip -qr "$GITHUB_WORKSPACE/out/themes/themes-wallpapers.zip" themes
+
+      - name: Upload launcher APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: 1-launcher-apk
+          path: out/launcher/*.apk
+          if-no-files-found: error
+
+      - name: Upload module APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: 2-modules-apks
+          path: out/modules/*.apk
+          if-no-files-found: warn
+
+      - name: Upload themes and wallpapers
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3-themes-wallpapers
+          path: out/themes/themes-wallpapers.zip
